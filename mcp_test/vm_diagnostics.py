@@ -21,24 +21,155 @@ VMX_MEMORY_FILE = LOG_DIR / "vmx_paths.json"
 _LEGACY_VMX_MEMORY_FILE = Path(__file__).with_name("vmx_paths.json")
 VMX_PICKER_LOCK = Lock()
 VMWARE_DEFAULT_NETWORKS = {"bridged": "VMnet0", "hostonly": "VMnet1", "nat": "VMnet8"}
-WINDOWS_GUEST_NETWORK_QUERY = """
-$ErrorActionPreference = 'Stop'
-
-$interfaces = @(Get-NetIPConfiguration -All |
-    Where-Object { $_.NetAdapter } |
-    ForEach-Object {
-        @{
-            InterfaceAlias = $_.InterfaceAlias
-            InterfaceIndex = $_.InterfaceIndex
-            mac = [string]$_.NetAdapter.MacAddress
-            ipv4 = @($_.IPv4Address | Select-Object IPAddress, PrefixLength)
-            gateways = @($_.IPv4DefaultGateway.NextHop | Where-Object { $_ })
-            dns_servers = @($_.DNSServer.ServerAddresses | Where-Object { $_ })
+WINDOWS_GUEST_IPV4_CONFIGURATION = """
+$tunnelInterfaceType = 131
+$ipv4Adapters = @(Get-NetIPConfiguration -All | Where-Object {
+    $_.NetAdapter -and ($_.NetAdapter.InterfaceType -ne $tunnelInterfaceType -or $_.IPv4Address)
+})
+function Get-IPv4DnsServers($adapter) {
+    foreach ($server in $adapter.DNSServer.ServerAddresses) {
+        $address = $null
+        if ([Net.IPAddress]::TryParse($server, [ref]$address) -and
+            $address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) {
+            $server
         }
-    })
+    }
+}
+"""
+
+WINDOWS_GUEST_NETWORK_QUERY = WINDOWS_GUEST_IPV4_CONFIGURATION + """
+$interfaces = @($ipv4Adapters | ForEach-Object {
+    $dhcpStatus = switch -Regex ([string]$_.NetIPv4Interface.Dhcp) {
+        '^(Enabled|1)$' { 'enabled' }
+        '^(Disabled|0)$' { 'disabled' }
+        default { 'unknown' }
+    }
+    @{
+        InterfaceAlias = $_.InterfaceAlias
+        InterfaceIndex = $_.InterfaceIndex
+        mac = [string]$_.NetAdapter.MacAddress
+        dhcp_status = $dhcpStatus
+        ipv4 = @($_.IPv4Address | Select-Object IPAddress, PrefixLength)
+        gateways = @($_.IPv4DefaultGateway.NextHop | Where-Object { $_ })
+        dns_servers = @(Get-IPv4DnsServers $_)
+    }
+})
 
 ConvertTo-Json -InputObject $interfaces -Depth 5 -Compress
 """
+
+WINDOWS_GUEST_ROUTES_QUERY = """
+$routes = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore |
+    Select-Object InterfaceIndex, DestinationPrefix, NextHop, RouteMetric, InterfaceMetric)
+$missing = @($routes | Where-Object { $null -eq $_.InterfaceMetric })
+if ($missing.Count -gt 0) {
+    $metrics = @{}
+    try {
+        Get-NetIPInterface -AddressFamily IPv4 -PolicyStore ActiveStore | ForEach-Object {
+            $metrics[[uint32]$_.InterfaceIndex] = $_.InterfaceMetric
+        }
+    } catch {
+        # The route table remains useful when interface metrics are unavailable.
+    }
+    foreach ($route in $missing) {
+        $route.InterfaceMetric = $metrics[[uint32]$route.InterfaceIndex]
+    }
+}
+ConvertTo-Json -InputObject $routes -Depth 5 -Compress
+"""
+
+WINDOWS_GUEST_PROBE_ROUTE = """
+function Find-ProbeInterface($address) {
+    Find-NetRoute -RemoteIPAddress $address | Where-Object DestinationPrefix |
+        Select-Object -First 1 -ExpandProperty InterfaceIndex
+}
+"""
+
+WINDOWS_GUEST_GATEWAY_PROBE = WINDOWS_GUEST_PROBE_ROUTE + """
+$gateways = Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore |
+    Where-Object { $_.DestinationPrefix -eq '0.0.0.0/0' -and $_.NextHop -ne '0.0.0.0' } |
+    Select-Object InterfaceIndex, NextHop -Unique
+$tests = @(foreach ($g in $gateways) {
+    $row = @{ Gateway=$g.NextHop; InterfaceIndex=$g.InterfaceIndex; Status='route_unavailable'; RoundTripTimeMs=$null; IcmpStatus=$null }
+    try {
+        $index = Find-ProbeInterface $g.NextHop
+        if ($null -ne $index -and $index -ne $g.InterfaceIndex) { $row.Status = 'route_uses_other_adapter' }
+        if ($null -ne $index -and $index -eq $g.InterfaceIndex) {
+            $target = [Net.IPAddress]$g.NextHop
+            $ping = [Net.NetworkInformation.Ping]::new()
+            try { $reply = $ping.Send($target, 1000) } finally { $ping.Dispose() }
+            $row.IcmpStatus = $reply.Status.ToString()
+            $row.Status = 'no_reply'
+            if ($reply.Status -eq 'Success' -and $target.Equals($reply.Address)) {
+                $row.Status = 'reply'
+                $row.RoundTripTimeMs = $reply.RoundtripTime
+            }
+        }
+    } catch { $row.Status = 'probe_failed' }
+    $row
+})
+ConvertTo-Json -InputObject $tests -Compress
+"""
+
+WINDOWS_GUEST_EXTERNAL_PROBE = WINDOWS_GUEST_PROBE_ROUTE + """
+$tests = @(foreach ($address in @('1.1.1.1', '8.8.8.8')) {
+    $row = @{ Target=$address; Port=443; InterfaceIndex=$null; Status='route_unavailable' }
+    try {
+        $row.InterfaceIndex = Find-ProbeInterface $address
+        if ($null -ne $row.InterfaceIndex) {
+            $client = [Net.Sockets.TcpClient]::new()
+            try {
+                $task = $client.ConnectAsync([Net.IPAddress]$address, 443)
+                $row.Status = if ($task.Wait(2000)) { 'connected' } else { 'timed_out' }
+            } catch { $row.Status = 'connect_failed' }
+            finally { $client.Dispose() }
+        }
+    } catch { $row.Status = 'probe_failed' }
+    $row
+})
+ConvertTo-Json -InputObject $tests -Compress
+"""
+
+WINDOWS_GUEST_DNS_PROBE = WINDOWS_GUEST_IPV4_CONFIGURATION + WINDOWS_GUEST_PROBE_ROUTE + """
+$queryName = 'example.com.'
+$tests = @(foreach ($adapter in $ipv4Adapters) {
+    foreach ($resolver in (Get-IPv4DnsServers $adapter | Select-Object -Unique)) {
+        $row = @{
+            InterfaceIndex = $adapter.InterfaceIndex
+            ProbeInterfaceIndex = $null
+            Server = $resolver
+            QueryName = $queryName
+            Status = 'probe_failed'
+            IPv4Addresses = @()
+            ErrorId = $null
+        }
+        try {
+            $row.ProbeInterfaceIndex = Find-ProbeInterface $resolver
+            if ($null -eq $row.ProbeInterfaceIndex) {
+                $row.Status = 'route_unavailable'
+            } elseif ($row.ProbeInterfaceIndex -ne $adapter.InterfaceIndex) {
+                $row.Status = 'route_uses_other_adapter'
+            } else {
+                $row.Status = 'query_failed'
+                $row.IPv4Addresses = @(
+                    Resolve-DnsName -Name $queryName -Type A -Server $resolver -DnsOnly -NoHostsFile -QuickTimeout |
+                    Where-Object { $_.Type -eq 'A' -and $_.Section -eq 'Answer' -and $_.IPAddress } |
+                    Select-Object -ExpandProperty IPAddress -Unique
+                )
+                $row.Status = if ($row.IPv4Addresses.Count -gt 0) { 'resolved' } else { 'no_a_record' }
+            }
+        } catch {
+            $row.ErrorId = ($_.FullyQualifiedErrorId -split ',', 2)[0]
+        }
+        $row
+    }
+})
+ConvertTo-Json -InputObject $tests -Depth 4 -Compress
+"""
+
+
+class GuestQueryError(RuntimeError):
+    """A guest collection failure with a fixed, public-safe stage code."""
 
 
 def read_vmx_adapters(vmx_path: Path, *, include_mac: bool = False) -> list[dict]:
@@ -345,13 +476,23 @@ def run_vmrun(vmrun: Path, *arguments: str) -> tuple[int, str]:
     return result.returncode, result.stdout.strip()
 
 
-def encode_windows_guest_network_query(guest_file: str) -> str:
+def encode_windows_guest_network_query(
+    guest_file: str, query: str = WINDOWS_GUEST_NETWORK_QUERY, *, guest_script: str | None = None
+) -> str:
     path_token = base64.b64encode(guest_file.encode("utf-8")).decode("ascii")
+    if guest_script is not None:
+        script_token = base64.b64encode(guest_script.encode("utf-8")).decode("ascii")
+        query = (
+            "$queryPath = [Text.Encoding]::UTF8.GetString("
+            f"[Convert]::FromBase64String('{script_token}'))\n"
+            "& ([scriptblock]::Create([IO.File]::ReadAllText($queryPath, [Text.Encoding]::UTF8)))"
+        )
     script = (
+        "$ErrorActionPreference = 'Stop'\n"
         "$outputPath = [Text.Encoding]::UTF8.GetString("
         f"[Convert]::FromBase64String('{path_token}'))\n"
         "$networkJson = & {\n"
-        f"{WINDOWS_GUEST_NETWORK_QUERY}\n"
+        f"{query}\n"
         "}\n"
         "Set-Content -LiteralPath $outputPath -Value $networkJson -Encoding UTF8 -ErrorAction Stop\n"
     )
@@ -381,35 +522,100 @@ def prompt_guest_credentials(vm_name: str) -> tuple[str, str] | None:
         root.destroy()
 
 
-def read_windows_guest_network(
-    vmrun: Path, vmx_path: Path, username: str, password: str
+def _read_windows_guest_query(
+    vmrun: Path, vmx: str, auth: tuple[str, ...], query: str, *, stage_query: bool = False
 ) -> list[dict]:
-    auth = ("-gu", username, "-gp", password)
-    vmx = str(vmx_path)
     code, guest_file = run_vmrun(vmrun, *auth, "createTempfileInGuest", vmx)
     if code != 0 or not guest_file:
-        raise RuntimeError("guest_tempfile_failed")
+        raise GuestQueryError("guest_tempfile_failed")
 
+    guest_script = f"{guest_file}.ps1" if stage_query else None
     try:
-        encoded = encode_windows_guest_network_query(guest_file)
-        code, _ = run_vmrun(
-            vmrun, *auth, "runProgramInGuest", vmx,
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-            "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded,
-        )
-        if code != 0:
-            raise RuntimeError("guest_network_query_failed")
-
         with TemporaryDirectory(prefix="troublest-") as folder:
+            if guest_script is not None:
+                local_script = Path(folder) / "query.ps1"
+                local_script.write_text(query, encoding="utf-8")
+                code, _ = run_vmrun(
+                    vmrun, *auth, "CopyFileFromHostToGuest", vmx, str(local_script), guest_script
+                )
+                if code != 0:
+                    raise GuestQueryError("guest_script_copy_failed")
+
+            encoded = encode_windows_guest_network_query(guest_file, query, guest_script=guest_script)
+            code, _ = run_vmrun(
+                vmrun, *auth, "runProgramInGuest", vmx,
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded,
+            )
+            if code != 0:
+                raise GuestQueryError("guest_program_failed")
+
             local_file = Path(folder) / "guest_network.json"
             code, _ = run_vmrun(
                 vmrun, *auth, "CopyFileFromGuestToHost", vmx, guest_file, str(local_file)
             )
             if code != 0:
-                raise RuntimeError("guest_result_copy_failed")
-            return json.loads(local_file.read_text(encoding="utf-8-sig"))
+                raise GuestQueryError("guest_result_copy_failed")
+            data = json.loads(local_file.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+                raise GuestQueryError("guest_result_invalid")
+            return data
+    except ValueError:
+        raise GuestQueryError("guest_result_invalid") from None
+    except OSError:
+        raise GuestQueryError("host_result_read_failed") from None
     finally:
+        if guest_script is not None:
+            run_vmrun(vmrun, *auth, "deleteFileInGuest", vmx, guest_script)
         run_vmrun(vmrun, *auth, "deleteFileInGuest", vmx, guest_file)
+
+
+def _read_windows_guest_probe(
+    vmrun: Path, vmx: str, auth: tuple[str, ...], query: str, *, empty_status: str = "collected"
+) -> dict:
+    try:
+        rows = _read_windows_guest_query(vmrun, vmx, auth, query, stage_query=True)
+        return {"status": "collected" if rows else empty_status, "tests": rows}
+    except GuestQueryError as exc:
+        return {"status": "read_failed", "tests": None, "error": str(exc)}
+
+
+def read_windows_guest_network(
+    vmrun: Path, vmx_path: Path, username: str, password: str, *,
+    include_routes: bool = False, include_connectivity: bool = False,
+    include_dns_resolution: bool = False,
+) -> list[dict] | dict:
+    auth = ("-gu", username, "-gp", password)
+    vmx = str(vmx_path)
+    interfaces = _read_windows_guest_query(vmrun, vmx, auth, WINDOWS_GUEST_NETWORK_QUERY, stage_query=True)
+    if not (include_routes or include_connectivity or include_dns_resolution):
+        return interfaces
+
+    result = {"guest_network": interfaces}
+    if include_routes:
+        try:
+            result["guest_routes"] = _read_windows_guest_query(vmrun, vmx, auth, WINDOWS_GUEST_ROUTES_QUERY)
+            result["guest_routes_status"] = "collected"
+        except GuestQueryError as exc:
+            result["guest_routes"] = None
+            result["guest_routes_status"] = "read_failed"
+            result["guest_routes_error"] = str(exc)
+
+    if include_connectivity:
+        connectivity = {
+            "gateway": _read_windows_guest_probe(
+                vmrun, vmx, auth, WINDOWS_GUEST_GATEWAY_PROBE, empty_status="no_default_gateway"
+            ),
+            "external": _read_windows_guest_probe(vmrun, vmx, auth, WINDOWS_GUEST_EXTERNAL_PROBE),
+        }
+        failures = sum(section["status"] == "read_failed" for section in connectivity.values())
+        result["guest_connectivity"] = connectivity
+        result["guest_connectivity_status"] = ("collected", "partial", "read_failed")[failures]
+    if include_dns_resolution:
+        result["guest_dns_resolution"] = _read_windows_guest_probe(
+            vmrun, vmx, auth, WINDOWS_GUEST_DNS_PROBE, empty_status="no_ipv4_dns_servers"
+        )
+    return result
 
 
 async def diagnose_vm_network(
@@ -417,15 +623,49 @@ async def diagnose_vm_network(
     guest_ipv4: str | None = None,
     include_guest_network: bool = False,
     guest_os: Literal["windows", "linux"] | None = None,
+    include_guest_routes: bool = False,
+    include_guest_connectivity: bool = False,
+    include_guest_dns_resolution: bool = False,
 ) -> dict:
-    """Read a VMware VM's adapter configuration and the host's VMware networks."""
+    """Read VMware VM adapter settings and the host's VMnet configuration.
+
+    For VMware DHCP setup, match adapters[].vmnet to host_networks[].vmnet
+    and inspect dhcp_configured. This indicates a matching host DHCP scope.
+    For the Windows guest's IPv4 DHCP client setting, set include_guest_network
+    to true and guest_os to windows. Read guest_network[].dhcp_status for
+    each adapter. An enabled client setting does not confirm a DHCP lease.
+    For the Windows guest's active IPv4 routing table, set include_guest_routes
+    to true. This also collects guest_network. Match guest_routes[].InterfaceIndex
+    to guest_network[].InterfaceIndex and check guest_routes_status. The guest
+    IPv4 interface table supplies missing InterfaceMetric values when available.
+    On a read failure, use guest_network_error or guest_routes_error to identify
+    the stage.
+    Set include_guest_connectivity to true for ICMP to the Windows guest's
+    IPv4 default gateways and TCP 443 to fixed public IPv4 endpoints. These
+    run inside the guest. Read guest_connectivity.gateway and .external;
+    check the per-target Status and match InterfaceIndex to guest_network.
+    A gateway with no ICMP reply can still forward traffic.
+    Set include_guest_dns_resolution to true to query example.com. A records
+    from the guest's configured IPv4 DNS servers. Check per-server Status in
+    guest_dns_resolution.tests. Guest adapter details and DNS probes omit
+    tunnels without an IPv4 address and only report IPv4 DNS server addresses.
+    """
     result = {}
     try:
-        result = await _diagnose_vm_network(vm_name, guest_ipv4, include_guest_network, guest_os)
+        result = await _diagnose_vm_network(
+            vm_name, guest_ipv4, include_guest_network, guest_os,
+            include_guest_routes, include_guest_connectivity, include_guest_dns_resolution,
+        )
         return result
     finally:
         status = (
-            result.get("guest_network_status")
+            result.get("guest_routes_error")
+            or result.get("guest_network_error")
+            or (result.get("guest_dns_resolution") or {}).get("error")
+            or result.get("guest_dns_resolution_status")
+            or result.get("guest_connectivity_status")
+            or result.get("guest_routes_status")
+            or result.get("guest_network_status")
             or result.get("guest_tools_state")
             or result.get("status")
             or result.get("error")
@@ -442,6 +682,9 @@ async def _diagnose_vm_network(
     guest_ipv4: str | None,
     include_guest_network: bool,
     guest_os: Literal["windows", "linux"] | None,
+    include_guest_routes: bool = False,
+    include_guest_connectivity: bool = False,
+    include_guest_dns_resolution: bool = False,
 ) -> dict:
     vm_name = vm_name.strip()
     if not vm_name or "\x00" in vm_name:
@@ -452,6 +695,10 @@ async def _diagnose_vm_network(
             guest_ipv4 = str(ipaddress.IPv4Address(guest_ipv4.strip()))
         except ipaddress.AddressValueError:
             return {"success": False, "error": "invalid_guest_ipv4"}
+
+    if include_guest_routes or include_guest_connectivity or include_guest_dns_resolution:
+        include_guest_network = True
+        guest_os = guest_os or "windows"
 
     vmx_path, status = await asyncio.to_thread(get_vmware_vmx, vm_name)
     if vmx_path is None:
@@ -497,6 +744,13 @@ async def _diagnose_vm_network(
 
     guest_network = None
     guest_network_status = None
+    guest_network_error = None
+    guest_routes = None
+    guest_routes_status = None
+    guest_routes_error = None
+    guest_connectivity = None
+    guest_connectivity_status = None
+    guest_dns_resolution = None
     if include_guest_network and guest_os is not None:
         if guest_os != "windows":
             guest_network_status = "unsupported_guest_os"
@@ -508,17 +762,33 @@ async def _diagnose_vm_network(
                 if credentials is None:
                     guest_network_status = "cancelled"
                 else:
-                    guest_network = await asyncio.to_thread(
-                        read_windows_guest_network, vmrun, vmx_path, *credentials
+                    guest_result = await asyncio.to_thread(
+                        read_windows_guest_network, vmrun, vmx_path, *credentials,
+                        include_routes=include_guest_routes,
+                        include_connectivity=include_guest_connectivity,
+                        include_dns_resolution=include_guest_dns_resolution,
                     )
+                    if isinstance(guest_result, dict):
+                        guest_network = guest_result["guest_network"]
+                        guest_routes = guest_result.get("guest_routes")
+                        guest_routes_status = guest_result.get("guest_routes_status")
+                        guest_routes_error = guest_result.get("guest_routes_error")
+                        guest_connectivity = guest_result.get("guest_connectivity")
+                        guest_connectivity_status = guest_result.get("guest_connectivity_status")
+                        guest_dns_resolution = guest_result.get("guest_dns_resolution")
+                    else:
+                        guest_network = guest_result
                     guest_network_status = "collected"
             except TclError:
                 guest_network_status = "credential_prompt_failed"
+            except GuestQueryError as exc:
+                guest_network_status = "read_failed"
+                guest_network_error = str(exc)
             except (OSError, ValueError, RuntimeError):
                 guest_network_status = "read_failed"
     match_guest_adapters(adapters, guest_network)
 
-    return {
+    result = {
         "success": True,
         "status": "vmx_found",
         "vmx_source": status,
@@ -531,3 +801,19 @@ async def _diagnose_vm_network(
         "host_networks": host_configuration["networks"],
         "host_network_sources_unavailable": host_configuration["sources_unavailable"],
     }
+    if guest_network_error is not None:
+        result["guest_network_error"] = guest_network_error
+    if include_guest_routes:
+        result["guest_routes"] = guest_routes
+        result["guest_routes_status"] = guest_routes_status or guest_network_status
+        if guest_routes_error is not None:
+            result["guest_routes_error"] = guest_routes_error
+    if include_guest_connectivity:
+        result["guest_connectivity"] = guest_connectivity
+        result["guest_connectivity_status"] = guest_connectivity_status or guest_network_status
+    if include_guest_dns_resolution:
+        result["guest_dns_resolution"] = guest_dns_resolution
+        result["guest_dns_resolution_status"] = (
+            guest_dns_resolution["status"] if guest_dns_resolution is not None else guest_network_status
+        )
+    return result

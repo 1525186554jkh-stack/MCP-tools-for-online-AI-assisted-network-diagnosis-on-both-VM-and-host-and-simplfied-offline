@@ -115,9 +115,7 @@ $config = Get-CimInstance `
     return _query_physical_adapter(if_index, "get_dhcp_configuration", "dhcp", query)
 
 
-def get_default_gateway(if_index: int) -> dict:
-    """Get IPv4 default gateways for a specified physical network adapter."""
-    query = """
+_DEFAULT_GATEWAYS_QUERY = """
 $gateways = @(
     Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore |
     Where-Object {
@@ -127,7 +125,24 @@ $gateways = @(
     } |
     Select-Object -ExpandProperty NextHop
 );
+"""
 
+
+_PROBE_ROUTE_QUERY = """
+function Get-ProbeRouteStatus($target, $interfaceIndex) {
+    $route = Find-NetRoute -RemoteIPAddress $target |
+        Where-Object { $_.DestinationPrefix } |
+        Select-Object -First 1
+    if ($null -eq $route) { return 'route_unavailable' }
+    if ($route.InterfaceIndex -ne $interfaceIndex) { return 'route_uses_other_adapter' }
+    return 'route_selected'
+}
+"""
+
+
+def get_default_gateway(if_index: int) -> dict:
+    """Get IPv4 default gateways for a specified physical network adapter."""
+    query = _DEFAULT_GATEWAYS_QUERY + """
 [PSCustomObject]@{
     InterfaceIndex = $index
     DefaultGateways = $gateways
@@ -136,18 +151,141 @@ $gateways = @(
     return _query_physical_adapter(if_index, "get_default_gateway", "gateway", query)
 
 
-def get_dns_configuration(if_index: int) -> dict:
-    """Get IPv4 DNS server addresses for a specified physical network adapter."""
-    query = """
-$dns = Get-DnsClientServerAddress `
-    -InterfaceIndex $index -AddressFamily IPv4;
+def test_gateway_connectivity(if_index: int) -> dict:
+    """Test IPv4 default gateways on a physical adapter with ICMP. No reply does not prove the gateway is down."""
+    query = _PROBE_ROUTE_QUERY + _DEFAULT_GATEWAYS_QUERY + """
+$tests = @(foreach ($gateway in ($gateways | Select-Object -Unique)) {
+    $test = [ordered]@{
+        Gateway = $gateway
+        Status = 'probe_failed'
+        IcmpStatus = $null
+        RoundTripTimeMs = $null
+    }
+    try {
+        $test.Status = Get-ProbeRouteStatus $gateway $index
+        if ($test.Status -eq 'route_selected') {
+            $target = [System.Net.IPAddress]$gateway
+            $ping = [System.Net.NetworkInformation.Ping]::new()
+            try {
+                $reply = $ping.Send($target, 1000)
+            } finally {
+                $ping.Dispose()
+            }
+            $test.IcmpStatus = $reply.Status.ToString()
+            if ($reply.Status -eq 'Success' -and $target.Equals($reply.Address)) {
+                $test.Status = 'reply'
+                $test.RoundTripTimeMs = $reply.RoundtripTime
+            } else {
+                $test.Status = 'no_reply'
+            }
+        }
+    } catch {
+        $test.Status = 'probe_failed'
+    }
+    [PSCustomObject]$test
+})
 
 [PSCustomObject]@{
     InterfaceIndex = $index
-    DNSServers = @($dns.ServerAddresses | Where-Object { $_ })
+    Status = if ($tests.Count -eq 0) { 'no_default_gateway' } else { 'checked' }
+    GatewayTests = $tests
+} | ConvertTo-Json -Depth 4 -Compress
+"""
+    return _query_physical_adapter(if_index, "test_gateway_connectivity", "gateway_connectivity", query)
+
+
+def test_external_connectivity(if_index: int) -> dict:
+    """Test IPv4 Internet reachability from a physical adapter using TCP to fixed public IPs, without DNS."""
+    query = _PROBE_ROUTE_QUERY + """
+$tests = @(foreach ($target in @('1.1.1.1', '8.8.8.8')) {
+    $test = [ordered]@{
+        Target = $target
+        Port = 443
+        Status = 'probe_failed'
+        SocketError = $null
+    }
+    $client = $null
+    try {
+        $test.Status = Get-ProbeRouteStatus $target $index
+        if ($test.Status -eq 'route_selected') {
+            $client = [System.Net.Sockets.TcpClient]::new()
+            $connection = $client.ConnectAsync([System.Net.IPAddress]$target, 443)
+            $test.Status = if ($connection.Wait(2000)) { 'connected' } else { 'timed_out' }
+        }
+    } catch {
+        $test.Status = 'probe_failed'
+        $failure = $_.Exception.GetBaseException()
+        if ($null -ne $client -and $failure -is [System.Net.Sockets.SocketException]) {
+            $test.Status = 'connect_failed'
+            $test.SocketError = $failure.SocketErrorCode.ToString()
+        }
+    } finally {
+        if ($null -ne $client) { $client.Dispose() }
+    }
+    [PSCustomObject]$test
+})
+
+[PSCustomObject]@{
+    InterfaceIndex = $index
+    EndpointTests = $tests
+} | ConvertTo-Json -Depth 4 -Compress
+"""
+    return _query_physical_adapter(if_index, "test_external_connectivity", "external_connectivity", query)
+
+
+_DNS_SERVERS_QUERY = """
+$dns = Get-DnsClientServerAddress -InterfaceIndex $index -AddressFamily IPv4
+$servers = @($dns.ServerAddresses | Where-Object { $_ })
+"""
+
+
+def get_dns_configuration(if_index: int) -> dict:
+    """Get IPv4 DNS server addresses for a specified physical network adapter."""
+    query = _DNS_SERVERS_QUERY + """
+[PSCustomObject]@{
+    InterfaceIndex = $index
+    DNSServers = $servers
 } | ConvertTo-Json -Compress
 """
     return _query_physical_adapter(if_index, "get_dns_configuration", "dns", query)
+
+
+def test_dns_resolution(if_index: int) -> dict:
+    """Query a fixed A record through the IPv4 DNS servers configured on a physical adapter."""
+    query = _PROBE_ROUTE_QUERY + _DNS_SERVERS_QUERY + """
+$queryName = 'example.com.'
+$tests = @(foreach ($resolver in ($servers | Select-Object -Unique)) {
+    $test = [ordered]@{
+        Server = $resolver
+        Status = 'probe_failed'
+        IPv4Addresses = @()
+        ErrorId = $null
+    }
+    try {
+        $test.Status = Get-ProbeRouteStatus $resolver $index
+        if ($test.Status -eq 'route_selected') {
+            $test.Status = 'query_failed'
+            $test.IPv4Addresses = @(
+                Resolve-DnsName -Name $queryName -Type A -Server $resolver -DnsOnly -NoHostsFile -QuickTimeout |
+                Where-Object { $_.Type -eq 'A' -and $_.Section -eq 'Answer' -and $_.IPAddress } |
+                Select-Object -ExpandProperty IPAddress -Unique
+            )
+            $test.Status = if ($test.IPv4Addresses.Count -gt 0) { 'resolved' } else { 'no_a_record' }
+        }
+    } catch {
+        $test.ErrorId = ($_.FullyQualifiedErrorId -split ',', 2)[0]
+    }
+    [PSCustomObject]$test
+})
+
+[PSCustomObject]@{
+    InterfaceIndex = $index
+    QueryName = $queryName
+    Status = if ($tests.Count -eq 0) { 'no_dns_servers' } else { 'checked' }
+    ServerTests = $tests
+} | ConvertTo-Json -Depth 4 -Compress
+"""
+    return _query_physical_adapter(if_index, "test_dns_resolution", "dns_resolution", query)
 
 
 def get_routing_information(if_index: int) -> dict:
